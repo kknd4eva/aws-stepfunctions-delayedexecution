@@ -1,0 +1,224 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Delayed Execution POC using Step Functions Wait State (DynamoDB -> EventBridge Pipes -> Step Functions)
+
+Resources:
+  PromotionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-promotions"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  PromotionsApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-promotions-api"
+      Description: API for creating promotions with delayed execution
+
+  PromotionsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PromotionsApi
+      ParentId: !GetAtt PromotionsApi.RootResourceId
+      PathPart: promotions
+
+  PromotionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PromotionsApi
+      ResourceId: !Ref PromotionsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:dynamodb:action/PutItem"
+        Credentials: !GetAtt ApiGatewayRole.Arn
+        RequestTemplates:
+          application/json: |
+            {
+              "TableName": "${stageVariables.tableName}",
+              "Item": {
+                "id":              { "S": "$context.requestId" },
+                "promotionName":   { "S": "$input.path('$.promotionName')" },
+                "description":     { "S": "$input.path('$.description')" },
+                "startDateTime":   { "S": "$input.path('$.startDateTime')" },
+                "createdAt":       { "S": "$context.requestTime" }
+              }
+            }
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseTemplates:
+              application/json: |
+                {
+                  "message": "Promotion created successfully",
+                  "id": "$context.requestId"
+                }
+      MethodResponses:
+        - StatusCode: 200
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: PromotionsMethod
+    Properties:
+      RestApiId: !Ref PromotionsApi
+      StageName: prod
+      StageDescription:
+        Variables:
+          tableName: !Ref PromotionsTable
+
+  ApiGatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt PromotionsTable.Arn
+
+  PipeDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-pipe-dlq"
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  DelayedExecutionStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: "stepfunctions-delayed-execution-v2"
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Delayed execution state machine with wait until specific datetime",
+          "StartAt": "WaitUntilStartTime",
+          "States": {
+            "WaitUntilStartTime": {
+              "Type": "Wait",
+              "TimestampPath": "$[0].startDateTime",
+              "Next": "LogActivation"
+            },
+            "LogActivation": {
+              "Type": "Pass",
+              "Result": "Promotion activated",
+              "End": true
+            }
+          }
+        }
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/stepfunctions/${AWS::StackName}-delayed-execution-v2"
+      RetentionInDays: 7
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LogGroup.Arn
+
+  DdbToSfnPipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pipes.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PipePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource: !GetAtt PromotionsTable.StreamArn
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref DelayedExecutionStateMachine
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt PipeDeadLetterQueue.Arn
+
+  DdbToSfnPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub "${AWS::StackName}-ddb-to-sfn"
+      RoleArn: !GetAtt DdbToSfnPipeRole.Arn
+      Source: !GetAtt PromotionsTable.StreamArn
+      SourceParameters:
+        DynamoDBStreamParameters:
+          StartingPosition: LATEST
+        FilterCriteria:
+          Filters:
+            - Pattern: '{"eventName": ["INSERT"]}'
+      Target: !Ref DelayedExecutionStateMachine
+      TargetParameters:
+        StepFunctionStateMachineParameters:
+          InvocationType: FIRE_AND_FORGET
+        # Shape the execution input for the state machine
+        InputTemplate: |
+          {
+            "id": "<$.dynamodb.Keys.id.S>",
+            "promotionName": "<$.dynamodb.NewImage.promotionName.S>",
+            "description": "<$.dynamodb.NewImage.description.S>",
+            "startDateTime": "<$.dynamodb.NewImage.startDateTime.S>",
+            "createdAt": "<$.dynamodb.NewImage.createdAt.S>"
+          }
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${PromotionsApi}.execute-api.${AWS::Region}.amazonaws.com/prod/promotions"
+
+  TableName:
+    Description: DynamoDB table name
+    Value: !Ref PromotionsTable
+
+  StateMachineArn:
+    Description: Step Functions state machine ARN
+    Value: !Ref DelayedExecutionStateMachine
+
+  PipeDLQUrl:
+    Description: Pipe Dead Letter Queue URL
+    Value: !Ref PipeDeadLetterQueue
